@@ -28,6 +28,6 @@ struct s_flags {
 struct s_files_list *add_file(struct s_files_list *head, char *file_name);
 void parse_flags(struct s_flags *flags, char *flag);
 void destroy_files_list(struct s_files_list *head);
-void output_result(char *file_name, struct s_flags *flags);
+int output_result(char *file_name, struct s_flags *flags);
 
 #endif  //  SRC_CAT_S21_CAT_H_

@@ -14,6 +14,10 @@ clean:
 
 rebuild: clean all
 
+fclean: clean
+
+re: rebuild
+
 style:
 	clang-format -n --style=Google *.[ch]
 	cppcheck *.[ch]

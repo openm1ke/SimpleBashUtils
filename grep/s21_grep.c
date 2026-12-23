@@ -1,91 +1,135 @@
 #include "s21_grep.h"
 
-int main(int argc, char **argv) {
-  struct s_flags flags = {argv[0], 0, 0, 0, 0,   0,    0, 0,
-                          0,       0, 1, 0, {0}, NULL, 0};
-  struct s_files_list *temp = NULL;
+static int process_stream(FILE *fp, const char *label, struct s_flags *flags,
+                          const regex_t *regex, int *found);
 
-  // получение и разделение регулярок, флагов и файлов
+int main(int argc, char **argv) {
+  struct s_flags flags = {0};
+  flags.name = argv[0];
+  flags.line_number = 1;
+
   parse_flags(&flags, argc, argv);
 
-  // вывод результата поиска по каждому файлу
-  temp = flags.files;
-  while (temp != NULL) {
-    output_result(temp->file_name, &flags);
-    temp = temp->next;
+  if (!flags.has_pattern) {
+    if (!flags.s_flag) {
+      fprintf(stderr, "Usage: %s [OPTION]... PATTERN [FILE]...\n", flags.name);
+    }
+    destroy_files_list(flags.files);
+    free(flags.pattern);
+    return 2;
   }
 
+  int cflags = REG_EXTENDED | (flags.i_flag ? REG_ICASE : 0);
+  regex_t regex;
+  int reg_err = regcomp(&regex, flags.pattern, cflags);
+  if (reg_err != 0) {
+    if (!flags.s_flag) {
+      char errbuf[256];
+      regerror(reg_err, &regex, errbuf, sizeof(errbuf));
+      fprintf(stderr, "%s: %s\n", flags.name, errbuf);
+    }
+    destroy_files_list(flags.files);
+    free(flags.pattern);
+    return 2;
+  }
+
+  int io_error = 0;
+  int any_match = 0;
+  if (flags.files == NULL) {
+    io_error |=
+        process_stream(stdin, "(standard input)", &flags, &regex, &any_match);
+  } else {
+    for (struct s_files_list *cur = flags.files; cur != NULL; cur = cur->next) {
+      io_error |= output_result(cur->file_name, &flags, &regex, &any_match);
+    }
+  }
+
+  regfree(&regex);
   destroy_files_list(flags.files);
+  free(flags.pattern);
+
+  if (io_error) {
+    return 2;
+  }
+  return any_match ? 0 : 1;
+}
+
+int add_pattern(struct s_flags *flags, const char *pattern) {
+  size_t pat_len = strlen(pattern);
+  size_t sep_len = flags->has_pattern ? 1 : 0;
+  size_t cur_len = flags->pattern ? strlen(flags->pattern) : 0;
+  size_t new_len = cur_len + sep_len + pat_len + 1;
+
+  char *resized = realloc(flags->pattern, new_len);
+  if (resized == NULL) {
+    return -1;
+  }
+  flags->pattern = resized;
+
+  if (!flags->has_pattern) {
+    memcpy(flags->pattern, pattern, pat_len + 1);
+    flags->has_pattern = 1;
+  } else {
+    flags->pattern[cur_len] = '|';
+    memcpy(flags->pattern + cur_len + 1, pattern, pat_len + 1);
+  }
   return 0;
 }
 
-void add_pattern(struct s_flags *flags, char *pattern) {
-  char buffer[1024] = {0};
-  if (strlen(flags->pattern) == 0) {
-    memcpy(flags->pattern, pattern, strlen(pattern) + 1);
-  } else {
-    strcat(buffer, flags->pattern);
-    strcat(buffer, "|");
-    strcat(buffer, pattern);
-    memcpy(flags->pattern, buffer, strlen(buffer));
-  }
-}
-
-void add_pattern_from_file(struct s_flags *flags, char *file_name) {
-  FILE *fp;
-  char str[1024] = {0};
-  char *ch;
-  fp = fopen(file_name, "rb");
+int add_pattern_from_file(struct s_flags *flags, const char *file_name) {
+  FILE *fp = fopen(file_name, "rb");
   if (fp == NULL) {
-    if (!flags->s_flag)
+    if (!flags->s_flag) {
       fprintf(stderr, "%s: %s: No such file or directory\n", flags->name,
               file_name);
-    return;
+    }
+    return -1;
   }
 
-  while (!feof(fp)) {
-    if (fgets(str, 1024, fp)) {
-      if ((ch = strchr(str, '\n')) != NULL) {
-        *ch = '\0';
-      }
-      add_pattern(flags, str);
+  char *line = NULL;
+  size_t cap = 0;
+  ssize_t nread;
+  int rc = 0;
+
+  while ((nread = getline(&line, &cap, fp)) != -1) {
+    if (nread > 0 && line[nread - 1] == '\n') {
+      line[nread - 1] = '\0';
+    }
+    if (add_pattern(flags, line) != 0) {
+      rc = -1;
+      break;
     }
   }
+
+  free(line);
   fclose(fp);
+  return rc;
 }
 
-struct s_files_list *add_file(struct s_files_list *head, char *file_name) {
-  struct s_files_list *new, *tmp;
-  new = malloc(sizeof(struct s_files_list) * 1);
-  if (new == NULL) {
+struct s_files_list *add_file(struct s_files_list *tail, char *file_name) {
+  struct s_files_list *node = malloc(sizeof(*node));
+  if (node == NULL) {
     return NULL;
   }
-  new->file_name = file_name;
-  new->next = NULL;
-  if (head != NULL) {
-    tmp = head;
-    while (tmp->next != NULL) {
-      tmp->next = tmp;
-    }
-    tmp->next = new;
+  node->file_name = file_name;
+  node->next = NULL;
+
+  if (tail != NULL) {
+    tail->next = node;
   }
-  return new;
+  return node;
 }
 
 void destroy_files_list(struct s_files_list *head) {
-  struct s_files_list *temp = head, *next;
-  while (temp != NULL) {
-    next = temp->next;
-    free(temp);
-    temp = next;
+  while (head != NULL) {
+    struct s_files_list *next = head->next;
+    free(head);
+    head = next;
   }
-  next = NULL;
-  head = NULL;
 }
 
 void parse_flags(struct s_flags *flags, int argc, char **argv) {
   int c;
-  int pat = 0;
   struct s_files_list *tail = NULL;
 
   while ((c = getopt(argc, argv, "nicvle:f:hso")) != -1) {
@@ -106,12 +150,19 @@ void parse_flags(struct s_flags *flags, int argc, char **argv) {
         flags->l_flag = 1;
         break;
       case 'e':
-        add_pattern(flags, optarg);
-        pat = 1;
+        if (add_pattern(flags, optarg) != 0) {
+          fprintf(stderr, "Error allocating pattern buffer.\n");
+          destroy_files_list(flags->files);
+          free(flags->pattern);
+          exit(1);
+        }
         break;
       case 'f':
-        add_pattern_from_file(flags, optarg);
-        if (strlen(flags->pattern) > 0) pat = 1;
+        if (add_pattern_from_file(flags, optarg) != 0) {
+          destroy_files_list(flags->files);
+          free(flags->pattern);
+          exit(2);
+        }
         break;
       case 'h':
         flags->h_flag = 1;
@@ -124,155 +175,173 @@ void parse_flags(struct s_flags *flags, int argc, char **argv) {
         flags->o_flag = 1;
         break;
       default:
-        printf("Usage: s21_grep [OPTION]... PATTERN [FILE]...\n");
-        break;
+        fprintf(stderr, "Usage: %s [OPTION]... PATTERN [FILE]...\n",
+                flags->name);
+        destroy_files_list(flags->files);
+        free(flags->pattern);
+        exit(2);
     }
   }
+
   while (optind < argc) {
-    if (pat == 0) {
-      add_pattern(flags, argv[optind++]);
-      pat = 1;
-      continue;
-    }
-    if (!flags->files) {
-      tail = add_file(flags->files, argv[optind]);
-      if (tail == NULL) {
-        fprintf(stderr, "Error malloc in file-list.");
+    if (!flags->has_pattern) {
+      if (add_pattern(flags, argv[optind++]) != 0) {
+        fprintf(stderr, "Error allocating pattern buffer.\n");
+        destroy_files_list(flags->files);
+        free(flags->pattern);
         exit(1);
       }
-
-      flags->files = tail;
-    } else {
-      tail = add_file(tail, argv[optind]);
+      continue;
     }
+
+    struct s_files_list *node = add_file(tail, argv[optind]);
+    if (node == NULL) {
+      fprintf(stderr, "Error malloc in file-list.\n");
+      destroy_files_list(flags->files);
+      free(flags->pattern);
+      exit(1);
+    }
+    if (flags->files == NULL) {
+      flags->files = node;
+    }
+    tail = node;
     flags->files_count++;
     optind++;
   }
 }
 
-void output_result(char *file_name, struct s_flags *flags) {
-  FILE *fp;
+static int process_stream(FILE *fp, const char *label, struct s_flags *flags,
+                          const regex_t *regex, int *found) {
   char *line = NULL;
-  size_t len = 0;
-  int l_flag = 0;
-  int nread;
-  int result;
-  regex_t pattern;
+  size_t cap = 0;
+  ssize_t nread;
+  long line_number = 1;
+  long match_count = 0;
+  int matched_file = 0;
 
-  fp = fopen(file_name, "rb");
-  if (fp == NULL) {
-    if (!flags->s_flag)
-      fprintf(stderr, "%s: %s: No such file or directory\n", flags->name,
-              file_name);
-    return;
-  }
-
-  result =
-      regcomp(&pattern, flags->pattern,
-              flags->i_flag == 1 ? REG_ICASE | REG_EXTENDED : REG_EXTENDED);
-  if (result != 0) {
-    if (!flags->s_flag) fprintf(stderr, "Error compilation regex!\n");
-    if (fp) fclose(fp);
-    regfree(&pattern);
-    return;
-  }
-
-  if (flags->v_flag && flags->o_flag && !flags->l_flag && !flags->c_flag) {
-    if (fp) fclose(fp);
-    regfree(&pattern);
-    return;
-  }
-
-  while ((nread = getline(&line, &len, fp)) != -1) {
-    int c_flag = 0;
-    char *ch = NULL;
-
-    if ((ch = strchr(line, '\n')) != NULL) {
-      *ch = '\0';
+  while ((nread = getline(&line, &cap, fp)) != -1) {
+    if (nread > 0 && line[nread - 1] == '\n') {
+      line[nread - 1] = '\0';
     }
 
-    result = regexec(&pattern, line, 0, NULL, 0);
+    if (flags->o_flag) {
+      if (flags->v_flag) {
+        /* GNU grep -v -o не печатает фрагменты */
+        int exec_rc = regexec(regex, line, 0, NULL, 0);
+        if (exec_rc != 0) {
+          matched_file = 1;
+          if (found != NULL) {
+            *found = 1;
+          }
+          match_count++;
+          if (flags->l_flag) {
+            break;
+          }
+        }
+      } else {
+        const char *cursor = line;
+        regmatch_t match;
+        int line_matched = 0;
 
-    if (flags->o_flag && !flags->v_flag) {
-      size_t nmatch = 2;
-      regmatch_t temp[2];
-      regoff_t length;
-      result = regexec(&pattern, line, nmatch, temp, 0);
-      char *pstr = line;
-      while (result != REG_NOMATCH) {
-        length = temp[0].rm_eo - temp[0].rm_so;
-        int length_int = length;
+        while (regexec(regex, cursor, 1, &match, 0) == 0) {
+          line_matched = 1;
+          matched_file = 1;
+          if (found != NULL) {
+            *found = 1;
+          }
+
+          if (!flags->l_flag && !flags->c_flag) {
+            int len = (int)(match.rm_eo - match.rm_so);
+            if (flags->files_count > 1 && !flags->h_flag) {
+              printf("%s:", label);
+            }
+            if (flags->n_flag) {
+              printf("%ld:%.*s\n", line_number, len, cursor + match.rm_so);
+            } else {
+              printf("%.*s\n", len, cursor + match.rm_so);
+            }
+          }
+
+          if (match.rm_eo == 0) {
+            if (*cursor == '\0') {
+              break;
+            }
+            cursor++;
+          } else {
+            cursor += match.rm_eo;
+          }
+        }
+
+        if (line_matched) {
+          match_count++;
+          if (flags->l_flag) {
+            break;
+          }
+        }
+      }
+    } else {
+      int exec_rc = regexec(regex, line, 0, NULL, 0);
+      int is_match = (exec_rc == 0) ? 1 : 0;
+      int selected = flags->v_flag ? !is_match : is_match;
+
+      if (selected) {
+        matched_file = 1;
+        if (found != NULL) {
+          *found = 1;
+        }
+        match_count++;
 
         if (flags->l_flag) {
-          l_flag = 1;
-        } else if (flags->c_flag) {
-          c_flag = 1;
-        } else {
+          break;
+        }
+        if (!flags->c_flag) {
           if (flags->files_count > 1 && !flags->h_flag) {
-            printf("%s:", file_name);
+            printf("%s:", label);
           }
           if (flags->n_flag) {
-            printf("%d:%.*s\n", flags->line_number, length_int,
-                   pstr + temp[0].rm_so);
+            printf("%ld:%s\n", line_number, line);
           } else {
-            printf("%.*s\n", length_int, pstr + temp[0].rm_so);
+            printf("%s\n", line);
           }
         }
-        pstr += temp[0].rm_eo;
-        result = regexec(&pattern, pstr, nmatch, temp, 0);  // ищем совпадения
       }
-
-      if (c_flag) {
-        flags->count++;
-        c_flag = 0;
-      }
-      flags->line_number++;
-      continue;
     }
 
-    if (result == flags->v_flag) {
-      if (flags->l_flag) {
-        printf("%s\n", file_name);
-        flags->line_number++;
-        flags->count++;
-        break;
-      }
+    line_number++;
+  }
 
-      if (flags->n_flag && flags->o_flag) {
-        flags->count++;
-        continue;
-      }
+  free(line);
 
-      if (flags->c_flag == 0) {
-        if (flags->files_count > 1 && !flags->h_flag) {
-          printf("%s:", file_name);
-        }
-        if (flags->n_flag && !flags->o_flag) {
-          printf("%d:%s\n", flags->line_number, line);
-        } else {
-          printf("%s\n", line);
-        }
-      }
-      flags->count++;
+  if (flags->l_flag) {
+    if (matched_file) {
+      printf("%s\n", label);
     }
-    flags->line_number++;
-  }
-
-  if (l_flag) {
-    printf("%s\n", file_name);
-    l_flag = 0;
-  }
-
-  if (flags->c_flag && !flags->l_flag) {
+  } else if (flags->c_flag) {
     if (flags->files_count > 1 && !flags->h_flag) {
-      printf("%s:", file_name);
+      printf("%s:", label);
     }
-    printf("%d\n", flags->count);
-    flags->count = 0;
+    printf("%ld\n", match_count);
   }
 
-  if (line) free(line);
-  if (fp) fclose(fp);
-  flags->line_number = 1;
-  regfree(&pattern);
+  return 0;
+}
+
+int output_result(char *file_name, struct s_flags *flags, const regex_t *regex,
+                  int *found) {
+  if (strcmp(file_name, "-") == 0) {
+    return process_stream(stdin, "(standard input)", flags, regex, found);
+  }
+
+  FILE *fp = fopen(file_name, "rb");
+  if (fp == NULL) {
+    if (!flags->s_flag) {
+      fprintf(stderr, "%s: %s: No such file or directory\n", flags->name,
+              file_name);
+    }
+    return 1;
+  }
+
+  int rc = process_stream(fp, file_name, flags, regex, found);
+  fclose(fp);
+  return rc;
 }
